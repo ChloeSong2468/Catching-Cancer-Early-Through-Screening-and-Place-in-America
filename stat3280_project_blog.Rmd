@@ -1,0 +1,353 @@
+---
+title: "Catching Cancer Early, Through Screening and Place in America"
+author: "Chloe Song"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float:
+      collapsed: false
+    number_sections: false
+    theme: readable
+    self_contained: true
+---
+
+```{r setup,include=FALSE}
+knitr::opts_chunk$set(echo=FALSE,message=FALSE,warning=FALSE,
+                      fig.width=10,fig.height=5.6,out.width="100%",fig.align="center",dpi=150)
+suppressPackageStartupMessages({library(tidyverse);library(plotly)})
+stopifnot(file.exists("data/processed/county_joined.csv"),file.exists("data/processed/cancer_by_county_site.csv"),file.exists("data/processed/chr_premature_death_trends.csv"))
+
+style_choice <- "forest"
+
+presets <- list(ocean  = list(primary="#1F4E79",accent="#C43C39",seq=c("#EEF4FA","#8DB9DE","#2F6FA8","#0B2D4F")),
+  forest = list(primary="#B2D3C2", accent="#D9822B", seq=c("#EFF6F0","#9CCDAA","#3F8F6B","#12392F"))
+)
+pal <- c(presets[[style_choice]],list(
+  ink="#1F2933", muted="#667085", paper="#F6F8FA", line="#E4E7EC",
+
+  # Okabe-Ito colors are paired with visible group labels/marker shapes where possible.
+  income=c("Low income"="#D55E00","Middle income"="#E69F00","High income"="#0072B2"),
+  rural =c("Mostly urban"="#0072B2","Mixed"="#666666","Mostly rural"="#009E73"),
+  region=c(Northeast="#0072B2","North Central"="#E69F00",South="#009E73",West="#CC79A7"),
+  screen=c(Mammography="#CC79A7","Colorectal screening"="#0072B2")
+))
+
+app_url_explorer <- "https://csong2468.shinyapps.io/CancerExplorer/"   
+app_url_gap      <- "https://csong2468.shinyapps.io/ScreeningGap/"   
+
+
+# data
+dat <- read_csv("data/processed/county_joined.csv",col_types=cols(fips=col_character()),show_col_types=FALSE) |> filter(state!="CT") |>
+  mutate(rural_class=factor(rural_class,levels=c("Mostly urban","Mixed","Mostly rural")),
+         income_group=factor(income_group,levels=c("Low income","Middle income","High income")))
+sites <- read_csv("data/processed/cancer_by_county_site.csv",col_types=cols(fips=col_character()),show_col_types=FALSE)
+trends <- read_csv("data/processed/chr_premature_death_trends.csv",show_col_types=FALSE)
+
+state_path <- "data/processed/cancer_by_state_year.csv"
+has_state <- file.exists(state_path)
+if(has_state){
+  anim <- read_csv(state_path,show_col_types=FALSE) |>
+    group_by(state_name,state,region,year) |>
+    summarise(Incidence=first(rate[event_type=="Incidence"],default=NA_real_),
+              Mortality=first(rate[event_type=="Mortality"],default=NA_real_),
+              population=first(population,default=NA_real_),.groups="drop") |>
+    filter(is.finite(Incidence),is.finite(Mortality),is.finite(population)) |>
+    mutate(hover=paste0(state_name,", ",year,"<br>Incidence: ",round(Incidence,1),"<br>Mortality: ",round(Mortality,1)))
+}
+
+# county outlines 
+geo_path <- "data/processed/geojson-counties-fips.json"
+if(!file.exists(geo_path)) download.file("https://raw.githubusercontent.com/plotly/datasets/master/geojson-counties-fips.json",geo_path,mode="wb")
+counties_geo <- jsonlite::read_json(geo_path)
+
+# chart theme
+theme_project <- function() theme_minimal(base_size=13)+theme(
+  text=element_text(colour=pal$ink),
+  plot.title=element_text(face="bold",size=17,colour=pal$ink),
+  plot.title.position="plot",
+  plot.subtitle=element_text(colour=pal$muted,margin=margin(b=10)),
+  axis.title=element_text(colour=pal$muted,size=11),
+  strip.text=element_text(face="bold"),
+  panel.grid.minor=element_blank(),panel.grid.major=element_line(colour="#E9ECEF"),
+  legend.position="bottom",
+  plot.background=element_rect(fill="white",colour=NA),
+  plot.margin=margin(12,16,10,12))
+
+r_of <- function(x) round(cor(dat$cancer_rate_mortality,x,use="pairwise.complete.obs"),2)
+r_smoke <- r_of(dat$smoking); r_income <- r_of(dat$median_income)
+r_uninsured <- r_of(dat$uninsured); r_pm25 <- r_of(dat$pm25)
+ratio_med <- dat |> mutate(ratio=100*cancer_rate_mortality/cancer_rate_incidence) |>
+  group_by(income_group) |> summarise(m=median(ratio,na.rm=TRUE),.groups="drop") |> filter(!is.na(income_group))
+ratio_low <- round(ratio_med$m[ratio_med$income_group=="Low income"]); ratio_high <- round(ratio_med$m[ratio_med$income_group=="High income"])
+med_mort <- median(dat$cancer_rate_mortality,na.rm=TRUE)
+```
+
+```{r css,results="asis"}
+primary_dark <- colorRampPalette(c(pal$primary,"#000000"))(5)[2]
+css <- "
+body{background:{{paper}};color:{{ink}};font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;line-height:1.7;font-size:16px}
+.main-container{max-width:1120px}
+#header{background:linear-gradient(135deg,{{primary}},{{primary_dark}});color:#fff;padding:36px 40px 28px;border-radius:16px;margin:22px 0 26px}
+#header h1.title{color:#fff;font-weight:800;font-size:2.3em;margin:0 0 8px;line-height:1.15}
+#header h4.author{color:rgba(255,255,255,.85);margin:0;font-weight:400}
+#header h4.date{color:rgba(255,255,255,.85);margin:6px 0 0;font-weight:400}
+h2{margin-top:2.4em;padding-bottom:.3em;border-bottom:3px solid {{primary}};color:{{primary}};font-weight:700}
+h3{color:{{ink}};font-weight:700}
+.stats{display:flex;flex-wrap:wrap;gap:14px;margin:20px 0 28px}
+.stat{flex:1 1 210px;background:#fff;border:1px solid {{line}};border-top:5px solid {{accent}};border-radius:12px;padding:16px 20px;box-shadow:0 1px 4px rgba(16,24,40,.07)}
+.stat .big{font-size:2.1em;font-weight:800;color:{{primary}};line-height:1.1}
+.stat .lab{color:{{muted}};font-size:.88em;margin-top:6px;line-height:1.4}
+.callout{background:#fff;border:1px solid {{line}};border-left:6px solid {{accent}};border-radius:10px;padding:12px 20px;margin:20px 0;box-shadow:0 1px 3px rgba(16,24,40,.05)}
+.callout p:last-child{margin-bottom:0}
+p>img,div.figure img,.plotly.html-widget{box-sizing:border-box;max-width:100%;background:#fff;border:1px solid {{line}};border-radius:12px;box-shadow:0 1px 5px rgba(16,24,40,.07);padding:6px}
+.nav-pills>li>a{border-radius:20px;color:{{primary}};font-weight:600;margin-right:6px}
+.nav-pills>li.active>a,.nav-pills>li.active>a:hover,.nav-pills>li.active>a:focus{background:{{primary}};color:#fff}
+.tocify{border-radius:10px;border:1px solid {{line}}}
+.list-group-item.active,.list-group-item.active:hover,.list-group-item.active:focus{background:{{primary}};border-color:{{primary}}}
+.tab-content{padding-top:14px}
+"
+vals <- c(pal[c("paper","ink","primary","accent","line","muted")],list(primary_dark=primary_dark))
+for(k in names(vals)) css <- gsub(paste0("{{",k,"}}"),vals[[k]],css,fixed=TRUE)
+cat("<style>",css,"</style>")
+```
+
+## Why I looked into this
+
+Cancer is a topic where science and statistics can work together. I wanted to see how cancer mortality rates vary across places and which community characteristics are associated with those differences.
+
+Nationwide averages can hide a lot of factors that are truly involved. Two counties can be a few hours apart and have very different cancer death rates, and I wanted to understand what travels along with that gap: income, smoking, how rural a place is, and whether people are getting screened. Screening is the part that interested me most, since it is one of the few tools that can catch cancer before it becomes deadly.
+
+To explore this, I combined county-level data from U.S. Cancer Statistics, County Health Rankings, and CDC PLACES. The story includes **8 visualizations and 2 interactive apps** that you can explore yourself.
+
+## My Research Questions
+
+1. Where is cancer mortality highest in the U.S., and which cancer sites have the highest rates?
+2. Who bears the burden? How do income, rurality, and community conditions such as smoking line up with cancer deaths?
+3. Are higher screening rates associated with fewer deaths, even after accounting for income and insurance?
+4. How have cancer rates changed over time?
+
+## Short version
+
+Before the visualizations, here are four numbers that frame the rest of the post.
+
+```{r cards,results="asis"}
+card <- function(big,lab) sprintf('<div class="stat"><div class="big">%s</div><div class="lab">%s</div></div>',big,lab)
+cards <- c(
+  card(sprintf("%.0f",med_mort),"cancer deaths per 100,000 in the typical U.S. county"),
+  card(sprintf("%d vs %d",ratio_low,ratio_high),"county mortality-to-incidence ratio per 100, low- vs high-income counties"),
+  card(sprintf("r = %.2f",r_smoke),"correlation between adult smoking and county cancer mortality"),
+  if(has_state){
+    a <- anim |> group_by(year) |> summarise(m=median(Mortality),.groups="drop") |> arrange(year)
+    card(sprintf("%+.0f%%",100*(a$m[nrow(a)]/a$m[1]-1)),sprintf("change in the median state's cancer mortality, %d to %d",min(a$year),max(a$year)))
+  } else card(format(sum(is.finite(dat$cancer_rate_mortality)),big.mark=","),"counties with a published mortality rate")
+)
+cat('<div class="stats">',paste(cards,collapse=""),'</div>')
+```
+
+::: {.callout}
+Cancer outcomes differ sharply from one place to another. Smoking and income track county mortality most closely, lower-income counties have a higher county mortality-to-incidence ratio, and screening is associated with fewer deaths, though much of that link is entangled with community wealth. Everything here is descriptive: county averages describe places, not individuals, and cannot show cause.
+:::
+
+## Visualization 1: Where cancer mortality is highest
+
+I started with the most basic question: what does the country look like? Hover over a county to see its mortality rate. Counties in gray have no published rate (small counts are suppressed) or are in Connecticut, which I left out because its planning regions didn't match county boundaries. The color scale is capped at the 1st and 99th percentiles so that a handful of extreme counties don't overshadow other data.
+
+```{r map,fig.height=6}
+map_df <- dat |> filter(is.finite(cancer_rate_mortality)) |>
+  mutate(hover=paste0(county,", ",state,"<br>Mortality: ",round(cancer_rate_mortality,1)," per 100,000"))
+zr <- quantile(map_df$cancer_rate_mortality,c(.01,.99))
+plot_ly(map_df,type="choropleth",geojson=counties_geo,locations=~fips,z=~cancer_rate_mortality,
+        text=~hover,hoverinfo="text",zmin=zr[[1]],zmax=zr[[2]],
+        colorscale=list(c(0,pal$seq[1]),c(.33,pal$seq[2]),c(.66,pal$seq[3]),c(1,pal$seq[4])),
+        marker=list(line=list(width=.15,color="white")),
+        colorbar=list(title="Deaths per<br>100,000")) |>
+  layout(title=list(text="<b>Age-adjusted cancer mortality by county</b><br><sup>U.S. Cancer Statistics, 2020-2024, all sites, all races, both sexes</sup>"),
+         geo=list(scope="usa",projection=list(type="albers usa"),showlakes=FALSE,bgcolor="rgba(0,0,0,0)"),
+         margin=list(t=70)) |> config(displaylogo=FALSE)
+```
+
+Each county is shaded from light to dark green, and the darker the shade, the higher its cancer death rate. You can hover wherever on the United States' map to check any county you’re curious about, whether it’s your hometown or somewhere you’ve never been.
+
+Higher-mortality counties tend to show up next to one another instead of being scattered evenly, which hints that something about regions and communities is at work, not just by chance. The next few visualizations dive deeper into what that might be.
+
+## Visualization 2: Different cancer types have different mortality rates
+
+Before comparing places, I wanted to compare cancers, because cancer itself includes various types of diseases. Each pair of points is one cancer site (the twelve with the highest incidence). Sex-related cancers use that sex's rate. Incidence and mortality use different 5-year windows, so I read the gap between the two dots as a rough guide and not an exact survival figure.
+
+```{r sites}
+site_summary <- sites |> group_by(site,event_type) |> summarise(rate=median(rate,na.rm=TRUE),.groups="drop") |> filter(is.finite(rate))
+has_both <- site_summary |> count(site) |> filter(n==2) |> pull(site)   # sites with both an incidence and a mortality rate
+top <- site_summary |> filter(event_type=="Incidence",site %in% has_both) |> slice_max(rate,n=12) |> pull(site)
+site_summary |> filter(site %in% top) |> mutate(site=fct_reorder(site,rate,.fun=max)) |>
+  ggplot(aes(rate,site,color=event_type))+
+  geom_line(aes(group=site),color="#CBD2D9",linewidth=1)+geom_point(size=3.5)+
+  scale_color_manual(values=c(Incidence=pal$primary,Mortality=pal$accent))+
+  labs(title="Common cancers differ sharply in how often they lead to deaths",subtitle="Median county age-adjusted rate per 100,000",x="Rate per 100,000",y=NULL,color=NULL)+theme_project()
+```
+
+Each row is one cancer type, with a light green dot for how often it’s diagnosed and an orange dot for how often it kills, joined by a gray line. The rows are sorted so the most common cancers sit at the top, and the length of each line shows how far apart the two rates are.
+
+Breast and prostate cancer have high incidence but lower mortality in these data, while lung cancer has relatively high mortality. These patterns are consistent with several possible influences, including screening and treatment, but the comparison cannot show which factors explain them. That was my first hint of why screening might matter.
+
+## Visualization 3: County mortality-to-incidence ratio, by income
+
+Dividing the county mortality rate by the incidence rate gives a county-level mortality-to-incidence ratio. The rates cover different five-year periods, so this is a rough comparison across counties, not a measure of how many diagnosed people die. The median ratio is around `r ratio_low` per 100 in lower-income counties and `r ratio_high` in higher-income counties. I split the chart by rurality to see whether the income pattern also appears within rurality groups.
+
+```{r ratio}
+dat |> mutate(ratio=100*cancer_rate_mortality/cancer_rate_incidence) |>
+  filter(is.finite(ratio),!is.na(income_group),!is.na(rural_class)) |>
+  ggplot(aes(income_group,ratio,fill=income_group))+
+  geom_violin(alpha=.6,color=NA)+geom_boxplot(width=.15,outlier.alpha=.15,fill="white")+
+  facet_wrap(~rural_class)+scale_fill_manual(values=pal$income)+
+  labs(title="Lower-income counties have a higher mortality-to-incidence ratio",
+       subtitle="County rates cover different five-year periods; this is not case fatality",
+       x=NULL,y="Mortality-to-incidence ratio per 100")+guides(fill="none")+
+  theme_project()+theme(axis.text.x=element_text(angle=15,hjust=1))
+```
+Each shape is a violin: the wider it gets, the more counties sit at that value, and the white box inside marks the median and the middle half of counties. The three panels split counties by rurality, and within each panel the colors compare low, middle, and high income counties side by side.
+
+This is the most interesting chart to me because it compares county mortality and incidence rates rather than showing how much cancer occurs alone. The two rates do not follow the same group of people or the same time period, so the ratio cannot tell us how many diagnoses end in death. It shows a difference between county groups that deserves further study.
+
+## Visualization 4: Community conditions
+
+Next, I looked at four community factors one at a time. Across counties, cancer mortality moves most with smoking (correlation `r r_smoke`) and income (`r r_income`), only weakly with the uninsured rate (`r r_uninsured`), and not at all with PM2.5 air pollution (`r r_pm25`). These aren’t adjusted, so they overlap. Counties with lower incomes also tend to have higher smoking rates, which means part of each correlation may really belong to the other factor.
+
+```{r factors}
+long <- dat |> select(cancer_rate_mortality, smoking, uninsured, median_income, pm25) |>
+  pivot_longer(-cancer_rate_mortality, names_to = "factor", values_to = "value") |>
+  mutate(factor = recode(factor, smoking = "Adult smoking (%)", uninsured = "Uninsured (%)", median_income = "Median household income ($)", pm25 = "PM2.5 (\u00b5g/m\u00b3)")) |>
+  filter(is.finite(value),is.finite(cancer_rate_mortality))
+ggplot(long,aes(value,cancer_rate_mortality))+geom_point(alpha=.2,color=pal$primary,size=1)+
+  geom_smooth(method="lm",color=pal$accent,fill=pal$accent,alpha=.15)+facet_wrap(~factor,scales="free_x",ncol=2)+
+  labs(title="Smoking and income track cancer mortality most closely",x=NULL,y="Age-adjusted deaths per 100,000")+theme_project()
+```
+Each panel is one factor, and every dot is one county, with cancer deaths on the vertical axis in all four. The orange line is the overall trend, so you can see at a glance which factors tilt the cloud of dots and which barely move it. The dots are spread widely around: counties with the same smoking rate can still have very different mortality, so the factors may not predict a county’s outcome cleanly.
+
+## Visualization 5: Rural vs. urban
+
+Visualization 3 used rurality only to split its panels. Here it's the main question: do rural counties have higher cancer mortality? The rural data comes from County Health Rankings: below 25% rural is "mostly urban," 25 to 50% is "mixed," and above 50% is "mostly rural."
+
+```{r rurality}
+dat |> filter(!is.na(rural_class),is.finite(cancer_rate_mortality)) |>
+  ggplot(aes(rural_class,cancer_rate_mortality,fill=rural_class))+geom_violin(alpha=.6,color=NA)+
+  geom_boxplot(width=.15,outlier.alpha=.15,fill="white")+scale_fill_manual(values=pal$rural)+
+  labs(title="Rural counties have higher deaths, but groups overlap",x=NULL,y="Age-adjusted deaths per 100,000")+guides(fill="none")+theme_project()
+```
+
+This uses the same violin-and-box layout as visual #3, but with counties grouped just by how rural they are. If the three shapes overlapped completely, rurality wouldn’t matter, so the question is how much they separate and how much they still share.
+
+Rural counties do have higher deaths in these data, but the groups tend to overlap a lot. Rurality shifts the typical county without defining it, and many rural counties do well while many urban ones do not. (Part of the reason why I separated income from rurality earlier.)
+
+## Visualization 6: Does screening go along with fewer deaths?
+
+Now for the question I cared about most. Screening can find disease earlier and may raise measured incidence, because you find cases you would otherwise miss. The visualization below compares county screening estimates with deaths from the screened cancer: mammography for breast cancer, and colorectal screening for colon and rectum cancer. You can hover over the points to see which county each one is.
+
+```{r screening}
+screen <- bind_rows(dat |> transmute(fips,county,state,screen=pl_MAMMOUSE,measure="Mammography",site="Female Breast"),
+  dat |> transmute(fips,county,state,screen=pl_COLON_SCREEN,measure="Colorectal screening",site="Colon and Rectum")) |>
+  left_join(sites |> filter(event_type=="Mortality") |> select(fips,site,mortality=rate),by=c("fips","site")) |>
+  filter(is.finite(screen),is.finite(mortality))
+ggplotly(ggplot(screen,aes(screen,mortality,color=measure,text=paste(county,state,sep=", ")))+
+  geom_point(alpha=.5)+geom_smooth(method="lm",se=FALSE)+facet_wrap(~measure,scales="free")+
+  scale_color_manual(values=pal$screen)+
+  labs(title="Counties with more screening tend to have fewer deaths from that cancer",subtitle="PLACES screening (2022) vs. USCS site-specific mortality (2020-2024)",x="Adults screened (%)",y="Age-adjusted deaths per 100,000")+theme_project()+theme(legend.position="none"),tooltip="text") |> config(displaylogo=FALSE)
+```
+There are two panels in this graph: mammography screening against breast cancer deaths, and colorectal screening against colon and rectum cancer deaths. Each dot is a county, the line shows the overall trend, and hovering over a dot tells you which county it is.
+
+At first glance, this pattern looks encouraging: counties that screen more tend to have fewer deaths from the corresponding cancer. This is an association, though, and places that screen more also tend to be wealthier and better insured. That is what the next visualization looks at.
+
+## Visualization 7: Screening after adjustment
+
+Counties with more mammography tend to have lower breast cancer mortality, but counties with higher incomes and more insurance also tend to screen more. The graphic below includes all three factors in one model. All predictors are standardized, so each point estimates the change in deaths per 100,000 associated with a county being one standard deviation above average on that factor, holding the other two fixed.
+
+```{r model}
+breast <- dat |> inner_join(sites |> filter(site=="Female Breast",event_type=="Mortality") |> select(fips,outcome=rate),by="fips") |>
+  select(outcome,pl_MAMMOUSE,median_income,uninsured) |> drop_na() |>
+  mutate(across(c(pl_MAMMOUSE,median_income,uninsured),~as.numeric(scale(.x))))
+fit <- lm(outcome~pl_MAMMOUSE+median_income+uninsured,data=breast)
+co <- broom::tidy(fit,conf.int=TRUE) |> filter(term!="(Intercept)") |>
+  mutate(term=recode(term,pl_MAMMOUSE="Mammography screening",median_income="Median income",uninsured="Uninsured rate"))
+ggplot(co,aes(estimate,fct_reorder(term,estimate)))+geom_vline(xintercept=0,lty=2,color=pal$muted)+
+  geom_errorbar(aes(xmin=conf.low,xmax=conf.high),width=.15,color=pal$primary,orientation="y",linewidth=.8)+geom_point(size=3.5,color=pal$accent)+
+  labs(title="Adjusted county association with breast cancer mortality",
+       subtitle=paste0("OLS estimates with 95% confidence intervals, n = ",nrow(breast)," counties"),
+       x="Change in deaths per 100,000 per 1 SD increase",y=NULL)+theme_project()
+mam <- co |> filter(term=="Mammography screening"); inc <- co |> filter(term=="Median income")
+```
+
+::: {.callout}
+Once income and insurance are in the model, the mammography link shrinks to about `r round(mam$estimate,2)` deaths per 100,000 per standard deviation (95% interval `r round(mam$conf.low,2)` to `r round(mam$conf.high,2)`), while median income stays the strongest factor at `r round(inc$estimate,2)`. Much of the raw screening pattern is intertwined with community wealth, so the scenario slider in the Screening Gap app can be read as an association.
+:::
+
+Each point is the estimated association for one factor, and its horizontal line is a 95% confidence interval. The dashed line marks zero association; an interval that crosses zero is compatible with no association at this confidence level.
+
+This is my favorite part of the project because the story becomes more nuanced. Screening remains associated with fewer deaths, but part of the raw pattern overlaps with income and insurance. This model cannot separate every reason behind those county patterns.
+
+## Visualization 8: Change over time
+
+Everything so far is a snapshot. But have these patterns held still? Here's how the national picture has moved over time.
+
+```{r anim-text,results="asis"}
+if(has_state){
+  first <- as.integer(min(anim$year)); last <- as.integer(max(anim$year))
+  m <- anim |> filter(year %in% c(first,last)) |> group_by(year) |>
+    summarise(inc=median(Incidence),mort=median(Mortality),.groups="drop") |> arrange(year)
+  dm <- 100*(m$mort[2]/m$mort[1]-1); di <- 100*(m$inc[2]/m$inc[1]-1)
+  cat("The county charts use five-year periods; this animation uses state-level rates by year. Each bubble is a state, sized by population and identified by region color and marker shape. Incidence is on the horizontal axis and mortality is on the vertical. Press play or drag the slider to compare years.\n\n",
+      sprintf("From %d to %d, the median state cancer mortality rate changed by %+.0f%% and the incidence rate changed by %+.0f%%.\n\n", first, last, dm, di),
+      "These descriptive trends show how the rates changed, but cannot tell us why they changed.\n\n", sep="")
+  
+} else cat(" ")
+```
+
+```{r animation-cancer,eval=has_state}
+ax <- function(v, pad = .05) {
+  r <- range(v, na.rm = TRUE)
+  r + c(-1, 1) * diff(r) * pad
+}
+
+plot_ly(anim, x = ~Incidence, y = ~Mortality, frame = ~year, ids = ~state,
+        color = ~region, symbol = ~factor(region, levels = names(pal$region)),
+        symbols = c("circle", "square", "diamond", "triangle-up"),
+        size = ~population, sizes = c(8, 45),
+        text = ~hover, hoverinfo = "text", type = "scatter", mode = "markers",
+        colors = pal$region,
+        marker = list(opacity = .75, line = list(width = .5, color = "white"),
+                      sizemode = "area")) |>
+  layout(title = list(text = "<b>Cancer incidence and mortality by state, year by year</b><br><sup>Age-adjusted rates per 100,000, all sites, all races, both sexes</sup>"),
+         xaxis = list(title = "New cases per 100,000 (incidence)", range = ax(anim$Incidence)),
+         yaxis = list(title = "Deaths per 100,000 (mortality)", range = ax(anim$Mortality)),
+         legend = list(orientation = "h", y = -0.25), margin = list(t = 70)) |>
+  animation_opts(frame = 600, transition = 300, redraw = FALSE) |>
+  animation_slider(currentvalue = list(prefix = "Year: ")) |>
+  config(displaylogo = FALSE)
+```
+
+Most of the figures above compare counties across five-year periods, so this animation adds a time dimension. Each bubble is a state, and where it sits depends on how many people are diagnosed (horizontal) and how many die (vertical). Watching the bubbles move is a reminder that rates change over time, though the animation alone cannot explain why.
+
+## Explore it yourself
+
+I also built two Shiny apps so that you can interact with the data yourself, and answer your questions.
+
+### Cancer Explorer
+
+Pick a cancer site, outcome, and state to rank counties, or compare a site's rate against screening, smoking, income, and other factors.
+
+```{r app1,eval=!is.null(app_url_explorer)}
+knitr::include_app(app_url_explorer,height="780px")
+```
+
+### Screening Gap
+
+A county model for breast cancer mortality, mammography, income, and insurance. The value shows a prediction interval for an individual county; the curve's shaded band is a confidence interval for the mean estimate. This is a model scenario, not an intervention effect.
+
+```{r app2,eval=!is.null(app_url_gap)}
+knitr::include_app(app_url_gap,height="780px")
+```
+
+## Conclusion
+
+In conclusion, we can see that cancer is not one, national story but a collection of local ones. Mortality varies a lot from place to place: smoking and income track it most closely, lower-income counties have a higher county mortality-to-incidence ratio, and screening is associated with fewer deaths, even though much of that pattern is intertwined with community wealth. These patterns aren't fixed: `r if(has_state) sprintf("from %d to %d, the median state's cancer mortality rate changed by %+.0f%% while its incidence rate changed by %+.0f%%.", first, last, dm, di) else "rates change over time."` The key takeaway from this project is that access to screening, and the resources that make it possible, are part of the picture. Careful adjustment matters before we credit a factor!
+
+I hope that these visualizations have made you curious about the relationship between cancer and screening. Thank you for reading!
